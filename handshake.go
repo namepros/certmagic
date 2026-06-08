@@ -269,7 +269,7 @@ func DefaultCertificateSelector(hello *tls.ClientHelloInfo, choices []Certificat
 // An error will be returned if and only if no certificate is available.
 //
 // This function is safe for concurrent use.
-func (cfg *Config) getCertDuringHandshake(ctx context.Context, hello *tls.ClientHelloInfo, loadOrObtainIfNecessary bool) (Certificate, error) {
+func (cfg *Config) getCertDuringHandshake(ctx context.Context, hello *tls.ClientHelloInfo, loadOrObtainIfNecessary bool) (retCert Certificate, retErr error) {
 	logger := logWithRemote(cfg.Logger.Named("handshake"), hello)
 
 	// First check our in-memory cache to see if we've already loaded it
@@ -314,11 +314,13 @@ func (cfg *Config) getCertDuringHandshake(ctx context.Context, hello *tls.Client
 			timeout.Stop()
 		}
 
-		// If the leader got a result from an external cert manager, use it
-		// directly — these certs are not added to the cache, so a recursive
-		// cache lookup would miss. For cached certs (on-demand, managed),
-		// the waiter result will be empty and we fall through to the
-		// original recursive lookup.
+		// The leader propagates its outcome (certificate or error) to all
+		// waiters; use it directly. This avoids unbounded recursive
+		// re-entry into the wait queue when the leader fails (e.g. an
+		// on-demand permission denial) or when the loaded cert is evicted
+		// from the cache before waiters can re-look it up. Only if the
+		// leader somehow finished with neither a cert nor an error do we
+		// fall through to the original recursive lookup.
 		if !waiter.cert.Empty() || waiter.err != nil {
 			return waiter.cert, waiter.err
 		}
@@ -334,6 +336,18 @@ func (cfg *Config) getCertDuringHandshake(ctx context.Context, hello *tls.Client
 	// unblock others and clean up when we're done
 	defer func() {
 		certLoadWaitChansMu.Lock()
+		// Propagate this leader's outcome (certificate or error) to all
+		// waiters. Without this, waiters whose leader failed (e.g. an
+		// on-demand permission denial) or whose loaded cert was already
+		// evicted from the cache would recursively re-enter the wait queue;
+		// under sustained handshake load for uncertificated names, those
+		// goroutines accumulate without bound, each pinning live TLS
+		// handshake state (observed as multi-GB memory growth). The
+		// external-manager path may have already populated the waiter;
+		// don't overwrite it.
+		if waiter.cert.Empty() && waiter.err == nil {
+			waiter.cert, waiter.err = retCert, retErr
+		}
 		close(waiter.done)
 		delete(certLoadWaitChans, name)
 		certLoadWaitChansMu.Unlock()

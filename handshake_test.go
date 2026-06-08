@@ -14,10 +14,15 @@
 package certmagic
 
 import (
+	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"net"
+	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestGetCertificate(t *testing.T) {
@@ -104,5 +109,101 @@ func TestGetCertificate(t *testing.T) {
 		t.Errorf("Got an error with no SNI but matching IP, but shouldn't have: %v", err)
 	} else if cert == nil || len(cert.Leaf.IPAddresses) == 0 {
 		t.Errorf("Expected IP cert, got: %v", cert)
+	}
+}
+
+// TestGetCertDuringHandshakeWaiterErrorPropagation verifies that when the
+// "leader" goroutine loading/obtaining a certificate for a name fails (e.g.
+// an on-demand permission denial), the failure is propagated directly to all
+// goroutines waiting on it. Without propagation, each waiter recursively
+// re-enters the wait queue and eventually performs its own load/obtain
+// attempt; under sustained handshake load for uncertificated names those
+// recursing goroutines accumulate without bound, each pinning live TLS
+// handshake state.
+func TestGetCertDuringHandshakeWaiterErrorPropagation(t *testing.T) {
+	const serverName = "denied.example.com"
+
+	c := &Cache{
+		cache:      make(map[string]Certificate),
+		cacheIndex: make(map[string][]string),
+		logger:     defaultTestLogger,
+	}
+
+	denyErr := errors.New("on-demand permission denied")
+	release := make(chan struct{})
+	var decisionCalls atomic.Int32
+	cfg := &Config{
+		Logger:    defaultTestLogger,
+		certCache: c,
+		OnDemand: &OnDemandConfig{
+			DecisionFunc: func(ctx context.Context, name string) error {
+				decisionCalls.Add(1)
+				<-release // hold the leader so waiters queue behind it
+				return denyErr
+			},
+		},
+	}
+
+	l, _ := net.Listen("tcp", "127.0.0.1:0")
+	defer l.Close()
+	conn, err := net.Dial("tcp", l.Addr().String())
+	if err != nil {
+		t.Fatalf("failed to create test connection: %v", err)
+	}
+	defer conn.Close()
+
+	hello := &tls.ClientHelloInfo{ServerName: serverName, Conn: conn}
+	ctx := context.Background()
+
+	const numHandshakes = 5
+	results := make(chan error, numHandshakes)
+
+	// leader: takes the load slot for serverName and blocks in DecisionFunc
+	go func() {
+		_, err := cfg.getCertDuringHandshake(ctx, hello, true)
+		results <- err
+	}()
+
+	// wait until the leader has registered itself in the wait queue
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		certLoadWaitChansMu.Lock()
+		_, registered := certLoadWaitChans[serverName]
+		certLoadWaitChansMu.Unlock()
+		if registered {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("leader never registered in certLoadWaitChans")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	// waiters: queue behind the leader
+	for i := 1; i < numHandshakes; i++ {
+		go func() {
+			_, err := cfg.getCertDuringHandshake(ctx, hello, true)
+			results <- err
+		}()
+	}
+	time.Sleep(50 * time.Millisecond) // let waiters enter the select
+	close(release)                    // leader now fails with denyErr
+
+	for i := 0; i < numHandshakes; i++ {
+		select {
+		case err := <-results:
+			if err == nil || !strings.Contains(err.Error(), denyErr.Error()) {
+				t.Errorf("expected deny error, got: %v", err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatalf("timed out waiting for handshake result %d (waiters not unblocked by leader outcome)", i)
+		}
+	}
+
+	// The decision func must have been called exactly once: only the leader
+	// reaches the permission check; waiters receive its propagated error
+	// rather than recursing into their own load/obtain attempts.
+	if got := decisionCalls.Load(); got != 1 {
+		t.Errorf("expected exactly 1 decision-func call (leader only), got %d", got)
 	}
 }
