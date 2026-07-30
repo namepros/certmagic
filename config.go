@@ -1284,9 +1284,58 @@ func (cfg *Config) storageHasCertResources(ctx context.Context, issuer Issuer, d
 	certKey := StorageKeys.SiteCert(issuerKey, domain)
 	keyKey := StorageKeys.SitePrivateKey(issuerKey, domain)
 	metaKey := StorageKeys.SiteMeta(issuerKey, domain)
-	return cfg.Storage.Exists(ctx, certKey) &&
-		cfg.Storage.Exists(ctx, keyKey) &&
-		cfg.Storage.Exists(ctx, metaKey)
+	if !cfg.Storage.Exists(ctx, certKey) ||
+		!cfg.Storage.Exists(ctx, keyKey) ||
+		!cfg.Storage.Exists(ctx, metaKey) {
+		return false
+	}
+	return !cfg.certResourcesAreTorn(ctx, issuerKey, domain, certKey, keyKey)
+}
+
+// certResourcesAreTorn reports whether the stored certificate and private key
+// are provably not a pair, and clears them if so.
+//
+// A non-atomic storage backend writes the certificate, key and metadata as
+// separate operations, so an interruption between them can leave all three
+// present but the key belonging to a different certificate. Presence alone
+// then blocks re-issuance forever: the obtain short-circuits, the load fails,
+// and the name can never recover on its own.
+//
+// This only fires on a *proven* mismatch: both halves read, both parsed, and
+// the key demonstrably not the certificate's. Every other failure — a read
+// error, a decode error, anything ambiguous — returns false and leaves the
+// resources in place. That distinction is load-bearing. When storage reads
+// fail in bulk, treating unreadable resources as torn would stampede the CA
+// with orders for certificates already held, and would delete healthy state
+// during exactly the window when reads cannot be trusted.
+func (cfg *Config) certResourcesAreTorn(ctx context.Context, issuerKey, domain, certKey, keyKey string) bool {
+	certPEM, err := cfg.Storage.Load(ctx, certKey)
+	if err != nil {
+		return false
+	}
+	keyPEM, err := cfg.Storage.Load(ctx, keyKey)
+	if err != nil {
+		return false
+	}
+
+	_, err = tls.X509KeyPair(certPEM, keyPEM)
+	if err == nil || !strings.Contains(err.Error(), "private key does not match public key") {
+		return false
+	}
+
+	cfg.Logger.Named("obtain").Warn("stored certificate and key are not a pair; clearing so the name can be re-obtained",
+		zap.String("identifier", domain),
+		zap.String("issuer", issuerKey))
+
+	// Best-effort. If the delete fails the caller still declines to
+	// short-circuit, so the obtain proceeds and overwrites.
+	if err := cfg.deleteSiteAssets(ctx, issuerKey, domain); err != nil {
+		cfg.Logger.Named("obtain").Error("could not clear mismatched certificate resources",
+			zap.String("identifier", domain),
+			zap.Error(err))
+	}
+
+	return true
 }
 
 // deleteSiteAssets deletes the folder in storage containing the
