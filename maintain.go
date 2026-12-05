@@ -777,8 +777,8 @@ func deleteOldOCSPStaples(ctx context.Context, storage Storage, logger *zap.Logg
 // cleanPassStats is what one pass of deleteExpiredCerts did. It is logged as
 // one line per pass, so a cleaner that has stopped deleting shows in the logs.
 type cleanPassStats struct {
-	sites, certsChecked, expiredDeleted, skipped, deleteErrors, staleRemoved int
-	complete                                                                 bool
+	sites, certsChecked, expiredDeleted, skipped, deleteErrors int
+	complete                                                   bool
 }
 
 func (st cleanPassStats) log(logger *zap.Logger) {
@@ -793,25 +793,17 @@ func (st cleanPassStats) log(logger *zap.Logger) {
 			zap.Int("expired_deleted", st.expiredDeleted),
 			zap.Int("skipped", st.skipped),
 			zap.Int("delete_errors", st.deleteErrors),
-			zap.Int("stale_members_removed", st.staleRemoved),
 			zap.Bool("complete", st.complete),
 		)
 	}
 }
 
-// maxStaleCertCandidates bounds how many missing certificate files one pass
-// remembers for the re-check after the walk.
-const maxStaleCertCandidates = 10000
-
 // deleteExpiredCerts removes certificates that expired more than gracePeriod
 // ago. One bad entry must not stop the pass: a certificate file that cannot be
-// loaded, decoded or parsed is logged and skipped, and the walk goes on.
-//
-// A storage that keeps folder listings apart from the values (an index per
-// folder) can list a file whose value is gone. Such a member is removed only
-// when loading it says it does not exist, and only if it still does not exist
-// when read again after the walk, since a write in flight can list a file a
-// moment before its value lands. Any other load error leaves it alone.
+// loaded, decoded or parsed is logged, counted as skipped and left exactly as
+// it is, and the walk goes on. Nothing is deleted on a load error, "does not
+// exist" included: a storage can report a failed read that way (the Redis
+// module does for a timeout), so it proves nothing about the value.
 func deleteExpiredCerts(ctx context.Context, storage Storage, logger *zap.Logger, gracePeriod time.Duration) error {
 	var st cleanPassStats
 	defer func() { st.log(logger) }()
@@ -826,8 +818,6 @@ func deleteExpiredCerts(ctx context.Context, storage Storage, logger *zap.Logger
 		}
 		return nil
 	}
-
-	var stale []string
 
 	for _, issuerKey := range issuerKeys {
 		siteKeys, err := storage.List(ctx, issuerKey, false)
@@ -859,14 +849,6 @@ func deleteExpiredCerts(ctx context.Context, storage Storage, logger *zap.Logger
 				}
 
 				certFile, err := storage.Load(ctx, assetKey)
-				if errors.Is(err, fs.ErrNotExist) {
-					if len(stale) < maxStaleCertCandidates {
-						stale = append(stale, assetKey)
-					} else {
-						st.skipped++
-					}
-					continue
-				}
 				if err != nil {
 					logger.Warn("skipping certificate file that could not be loaded",
 						zap.String("asset_key", assetKey), zap.Error(err))
@@ -924,15 +906,6 @@ func deleteExpiredCerts(ctx context.Context, storage Storage, logger *zap.Logger
 		}
 	}
 
-	for _, crtKey := range stale {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		default:
-		}
-		removeStaleSiteMembers(ctx, storage, logger, crtKey, &st)
-	}
-
 	st.complete = true
 	return nil
 }
@@ -948,45 +921,6 @@ func deleteSiteFolderIfEmpty(ctx context.Context, storage Storage, logger *zap.L
 		logger.Error("could not delete empty site folder", zap.String("site_key", siteKey), zap.Error(err))
 		st.deleteErrors++
 	}
-}
-
-// removeStaleSiteMembers removes the certificate, key and metadata members of
-// one site folder whose values do not exist, if the certificate is still
-// missing now. A member whose value exists, or whose load fails for any other
-// reason, stays.
-func removeStaleSiteMembers(ctx context.Context, storage Storage, logger *zap.Logger, crtKey string, st *cleanPassStats) {
-	if _, err := storage.Load(ctx, crtKey); !errors.Is(err, fs.ErrNotExist) {
-		return
-	}
-
-	siteKey := path.Dir(crtKey)
-	listed, err := storage.List(ctx, siteKey, false)
-	if err != nil {
-		logger.Error("listing site contents", zap.String("site_key", siteKey), zap.Error(err))
-		st.skipped++
-		return
-	}
-
-	baseName := strings.TrimSuffix(crtKey, ".crt")
-	related := map[string]bool{crtKey: true, baseName + ".key": true, baseName + ".json": true}
-	for _, key := range listed {
-		if !related[key] {
-			continue
-		}
-		if _, err := storage.Load(ctx, key); !errors.Is(err, fs.ErrNotExist) {
-			continue
-		}
-		if err := storage.Delete(ctx, key); err != nil {
-			logger.Error("could not remove folder member whose value does not exist",
-				zap.String("asset_key", key), zap.Error(err))
-			st.deleteErrors++
-			continue
-		}
-		logger.Info("removed folder member whose value does not exist", zap.String("asset_key", key))
-		st.staleRemoved++
-	}
-
-	deleteSiteFolderIfEmpty(ctx, storage, logger, siteKey, st)
 }
 
 // forceRenew forcefully renews cert and replaces it in the cache, and returns the new certificate. It is intended

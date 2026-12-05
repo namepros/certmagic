@@ -32,7 +32,6 @@ type indexedStorage struct {
 	values  map[string][]byte
 	dirs    map[string][]string // folder -> members; a folder member ends in "/"
 	loadErr map[string]error
-	onLoad  func(key string)
 }
 
 func newIndexedStorage() *indexedStorage {
@@ -94,9 +93,6 @@ func (s *indexedStorage) Store(_ context.Context, key string, value []byte) erro
 }
 
 func (s *indexedStorage) Load(_ context.Context, key string) ([]byte, error) {
-	if s.onLoad != nil {
-		s.onLoad(key)
-	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.loadErr[key]; err != nil {
@@ -241,10 +237,35 @@ func assertSiteGone(t *testing.T, s *indexedStorage, name, why string) {
 	}
 }
 
+// assertStaleSiteListed checks that a site planted with plantStaleSite still
+// lists its three members: the cleaner removes nothing it could not load.
+func assertStaleSiteListed(t *testing.T, s *indexedStorage, name, why string) {
+	t.Helper()
+	crt, key, meta := siteKeys(name)
+	for _, k := range []string{crt, key, meta} {
+		if !s.listed(k) {
+			t.Errorf("%s: %s is no longer listed (%s)", name, k, why)
+		}
+	}
+	if !s.listed(path.Dir(crt)) {
+		t.Errorf("%s: its folder is no longer listed under the issuer (%s)", name, why)
+	}
+}
+
+func onlySummary(t *testing.T, logs *observer.ObservedLogs) observer.LoggedEntry {
+	t.Helper()
+	summary := logs.FilterMessage("expired certificate cleaning finished").All()
+	if len(summary) != 1 {
+		t.Fatalf("want one summary line per pass, got %d", len(summary))
+	}
+	return summary[0]
+}
+
 // A folder that lists a .crt whose value is gone used to end the whole pass,
-// so nothing after it was ever cleaned. The stale members go, the walk goes on,
-// and only certificates past the grace period are removed.
-func TestCleanStorageContinuesPastStaleCertMember(t *testing.T) {
+// so nothing after it was ever cleaned. The entry is skipped and counted, left
+// exactly as it is, and the walk goes on: only certificates past the grace
+// period are removed.
+func TestCleanStorageSkipsListedCertWhoseValueIsGone(t *testing.T) {
 	s := newIndexedStorage()
 	now := time.Now()
 
@@ -256,7 +277,7 @@ func TestCleanStorageContinuesPastStaleCertMember(t *testing.T) {
 	logger, logs := cleanTestLogger()
 	runClean(t, s, logger)
 
-	assertSiteGone(t, s, "stale.example", "every member was stale")
+	assertStaleSiteListed(t, s, "stale.example", "a load error never removes anything")
 	assertSiteGone(t, s, "expired.example", "expired 30 days ago, past the 14-day grace")
 	assertSitePresent(t, s, "valid.example", "not expired")
 	assertSitePresent(t, s, "grace.example", "expired 10 days ago, inside the grace")
@@ -265,18 +286,17 @@ func TestCleanStorageContinuesPastStaleCertMember(t *testing.T) {
 		t.Error("last_clean.json was not written")
 	}
 
-	summary := logs.FilterMessage("expired certificate cleaning finished").All()
-	if len(summary) != 1 {
-		t.Fatalf("want one summary line per pass, got %d", len(summary))
+	summary := onlySummary(t, logs)
+	if summary.Level != zapcore.WarnLevel {
+		t.Errorf("a pass that skipped an entry logs its summary at %v, want warn", summary.Level)
 	}
-	fields := summary[0].ContextMap()
+	fields := summary.ContextMap()
 	want := map[string]int64{
-		"sites":                 4,
-		"certs_checked":         3,
-		"expired_deleted":       1,
-		"skipped":               0,
-		"delete_errors":         0,
-		"stale_members_removed": 3,
+		"sites":           4,
+		"certs_checked":   3,
+		"expired_deleted": 1,
+		"skipped":         1,
+		"delete_errors":   0,
 	}
 	for k, v := range want {
 		if got, ok := fields[k].(int64); !ok || got != v {
@@ -286,11 +306,14 @@ func TestCleanStorageContinuesPastStaleCertMember(t *testing.T) {
 	if fields["complete"] != true {
 		t.Errorf("summary complete = %v, want true", fields["complete"])
 	}
+	if _, ok := fields["stale_members_removed"]; ok {
+		t.Error("the summary reports stale member removal, which the cleaner must not do")
+	}
 }
 
-// Only a load that says the value does not exist makes a member stale. Any
-// other failure, and a value that does not decode or parse, is skipped and
-// left exactly as it is, and the walk goes on to the certificates after it.
+// A value that does not decode or parse, and a load that fails, are skipped and
+// left exactly as they are, and the walk goes on to the certificates after
+// them.
 func TestCleanStorageSkipsUnreadableCertsWithoutRemovingThem(t *testing.T) {
 	s := newIndexedStorage()
 	now := time.Now()
@@ -307,57 +330,44 @@ func TestCleanStorageSkipsUnreadableCertsWithoutRemovingThem(t *testing.T) {
 
 	assertSitePresent(t, s, "notpem.example", "does not decode; skipped, never removed")
 	assertSitePresent(t, s, "badder.example", "does not parse; skipped, never removed")
-	assertSitePresent(t, s, "timeout.example", "load failed for another reason; skipped, never removed")
+	assertSitePresent(t, s, "timeout.example", "load failed; skipped, never removed")
 	assertSiteGone(t, s, "expired.example", "expired past the grace, after three bad entries")
 
-	summary := logs.FilterMessage("expired certificate cleaning finished").All()
-	if len(summary) != 1 {
-		t.Fatalf("want one summary line per pass, got %d", len(summary))
+	summary := onlySummary(t, logs)
+	if summary.Level != zapcore.WarnLevel {
+		t.Errorf("a pass that skipped entries logs its summary at %v, want warn", summary.Level)
 	}
-	if summary[0].Level != zapcore.WarnLevel {
-		t.Errorf("a pass that skipped entries logs its summary at %v, want warn", summary[0].Level)
-	}
-	fields := summary[0].ContextMap()
-	if got := fields["skipped"]; got != int64(3) {
+	if got := summary.ContextMap()["skipped"]; got != int64(3) {
 		t.Errorf("summary skipped = %v, want 3", got)
-	}
-	if got := fields["stale_members_removed"]; got != int64(0) {
-		t.Errorf("summary stale_members_removed = %v, want 0", got)
 	}
 }
 
-// A certificate being written when the walk reads it can look stale for an
-// instant: the folder lists it before its value lands. A member is dropped
-// only if it is still missing when checked again after the walk.
-func TestCleanStorageKeepsCertThatLandsDuringThePass(t *testing.T) {
+// caddy-storage-redis returns fs.ErrNotExist for any failed read, a timeout
+// included, because it tests the reply's data before its error. "Does not
+// exist" from Load is therefore no proof of anything: a valid certificate whose
+// loads fail that way must keep every value and every listing.
+func TestCleanStorageNeverRemovesAnythingWhenLoadSaysNotExist(t *testing.T) {
 	s := newIndexedStorage()
-	plantStaleSite(s, "landing.example")
-	crt, key, meta := siteKeys("landing.example")
-	certPEM := certExpiringAt(t, "landing.example", time.Now().Add(60*24*time.Hour))
+	now := time.Now()
 
-	// The walk's load of the .crt sees nothing; the write lands before the
-	// re-check reads it again.
-	loads := 0
-	s.onLoad = func(k string) {
-		if k == crt {
-			loads++
-			if loads == 2 {
-				_ = s.Store(context.Background(), key, []byte("key"))
-				_ = s.Store(context.Background(), crt, certPEM)
-				_ = s.Store(context.Background(), meta, []byte("{}"))
-			}
-		}
+	storeSite(t, s, "valid.example", certExpiringAt(t, "valid.example", now.Add(60*24*time.Hour)))
+	crt, key, meta := siteKeys("valid.example")
+	for _, k := range []string{crt, key, meta} {
+		s.loadErr[k] = fs.ErrNotExist
 	}
+	storeSite(t, s, "expired.example", certExpiringAt(t, "expired.example", now.Add(-30*24*time.Hour)))
 
 	logger, logs := cleanTestLogger()
 	runClean(t, s, logger)
 
-	assertSitePresent(t, s, "landing.example", "its value landed before the re-check")
-	summary := logs.FilterMessage("expired certificate cleaning finished").All()
-	if len(summary) != 1 {
-		t.Fatalf("want one summary line per pass, got %d", len(summary))
+	assertSitePresent(t, s, "valid.example", "its loads failed as not-exist, but its values are there")
+	assertSiteGone(t, s, "expired.example", "expired past the grace, after the entry that failed to load")
+
+	fields := onlySummary(t, logs).ContextMap()
+	if got := fields["skipped"]; got != int64(1) {
+		t.Errorf("summary skipped = %v, want 1", got)
 	}
-	if got := summary[0].ContextMap()["stale_members_removed"]; got != int64(0) {
-		t.Errorf("summary stale_members_removed = %v, want 0", got)
+	if got := fields["expired_deleted"]; got != int64(1) {
+		t.Errorf("summary expired_deleted = %v, want 1", got)
 	}
 }
