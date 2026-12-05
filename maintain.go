@@ -29,6 +29,7 @@ import (
 
 	"github.com/mholt/acmez/v3/acme"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
 	"golang.org/x/crypto/ocsp"
 )
 
@@ -773,17 +774,66 @@ func deleteOldOCSPStaples(ctx context.Context, storage Storage, logger *zap.Logg
 	return nil
 }
 
+// cleanPassStats is what one pass of deleteExpiredCerts did. It is logged as
+// one line per pass, so a cleaner that has stopped deleting shows in the logs.
+type cleanPassStats struct {
+	sites, certsChecked, expiredDeleted, skipped, deleteErrors, staleRemoved int
+	complete                                                                 bool
+}
+
+func (st cleanPassStats) log(logger *zap.Logger) {
+	level := zapcore.InfoLevel
+	if st.skipped > 0 || st.deleteErrors > 0 || !st.complete {
+		level = zapcore.WarnLevel
+	}
+	if ce := logger.Check(level, "expired certificate cleaning finished"); ce != nil {
+		ce.Write(
+			zap.Int("sites", st.sites),
+			zap.Int("certs_checked", st.certsChecked),
+			zap.Int("expired_deleted", st.expiredDeleted),
+			zap.Int("skipped", st.skipped),
+			zap.Int("delete_errors", st.deleteErrors),
+			zap.Int("stale_members_removed", st.staleRemoved),
+			zap.Bool("complete", st.complete),
+		)
+	}
+}
+
+// maxStaleCertCandidates bounds how many missing certificate files one pass
+// remembers for the re-check after the walk.
+const maxStaleCertCandidates = 10000
+
+// deleteExpiredCerts removes certificates that expired more than gracePeriod
+// ago. One bad entry must not stop the pass: a certificate file that cannot be
+// loaded, decoded or parsed is logged and skipped, and the walk goes on.
+//
+// A storage that keeps folder listings apart from the values (an index per
+// folder) can list a file whose value is gone. Such a member is removed only
+// when loading it says it does not exist, and only if it still does not exist
+// when read again after the walk, since a write in flight can list a file a
+// moment before its value lands. Any other load error leaves it alone.
 func deleteExpiredCerts(ctx context.Context, storage Storage, logger *zap.Logger, gracePeriod time.Duration) error {
+	var st cleanPassStats
+	defer func() { st.log(logger) }()
+
 	issuerKeys, err := storage.List(ctx, prefixCerts, false)
 	if err != nil {
 		// maybe just hasn't been created yet; no big deal
+		if errors.Is(err, fs.ErrNotExist) {
+			st.complete = true
+		} else {
+			logger.Warn("listing certificate issuers", zap.Error(err))
+		}
 		return nil
 	}
+
+	var stale []string
 
 	for _, issuerKey := range issuerKeys {
 		siteKeys, err := storage.List(ctx, issuerKey, false)
 		if err != nil {
 			logger.Error("listing contents", zap.String("issuer_key", issuerKey), zap.Error(err))
+			st.skipped++
 			continue
 		}
 
@@ -794,10 +844,12 @@ func deleteExpiredCerts(ctx context.Context, storage Storage, logger *zap.Logger
 				return ctx.Err()
 			default:
 			}
+			st.sites++
 
 			siteAssets, err := storage.List(ctx, siteKey, false)
 			if err != nil {
 				logger.Error("listing site contents", zap.String("site_key", siteKey), zap.Error(err))
+				st.skipped++
 				continue
 			}
 
@@ -807,17 +859,35 @@ func deleteExpiredCerts(ctx context.Context, storage Storage, logger *zap.Logger
 				}
 
 				certFile, err := storage.Load(ctx, assetKey)
+				if errors.Is(err, fs.ErrNotExist) {
+					if len(stale) < maxStaleCertCandidates {
+						stale = append(stale, assetKey)
+					} else {
+						st.skipped++
+					}
+					continue
+				}
 				if err != nil {
-					return fmt.Errorf("loading certificate file %s: %v", assetKey, err)
+					logger.Warn("skipping certificate file that could not be loaded",
+						zap.String("asset_key", assetKey), zap.Error(err))
+					st.skipped++
+					continue
 				}
 				block, _ := pem.Decode(certFile)
 				if block == nil || block.Type != "CERTIFICATE" {
-					return fmt.Errorf("certificate file %s does not contain PEM-encoded certificate", assetKey)
+					logger.Warn("skipping certificate file that does not contain a PEM-encoded certificate",
+						zap.String("asset_key", assetKey))
+					st.skipped++
+					continue
 				}
 				cert, err := x509.ParseCertificate(block.Bytes)
 				if err != nil {
-					return fmt.Errorf("certificate file %s is malformed; error parsing PEM: %v", assetKey, err)
+					logger.Warn("skipping malformed certificate file",
+						zap.String("asset_key", assetKey), zap.Error(err))
+					st.skipped++
+					continue
 				}
+				st.certsChecked++
 
 				if expiredTime := time.Since(expiresAt(cert)); expiredTime >= gracePeriod {
 					logger.Info("certificate expired beyond grace period; cleaning up",
@@ -825,6 +895,7 @@ func deleteExpiredCerts(ctx context.Context, storage Storage, logger *zap.Logger
 						zap.Duration("expired_for", expiredTime),
 						zap.Duration("grace_period", gracePeriod))
 					baseName := strings.TrimSuffix(assetKey, ".crt")
+					certDeleted := true
 					for _, relatedAsset := range []string{
 						assetKey,
 						baseName + ".key",
@@ -837,26 +908,85 @@ func deleteExpiredCerts(ctx context.Context, storage Storage, logger *zap.Logger
 								zap.String("base_name", baseName),
 								zap.String("related_asset", relatedAsset),
 								zap.Error(err))
+							st.deleteErrors++
+							if relatedAsset == assetKey {
+								certDeleted = false
+							}
 						}
+					}
+					if certDeleted {
+						st.expiredDeleted++
 					}
 				}
 			}
 
-			// update listing; if folder is empty, delete it
-			siteAssets, err = storage.List(ctx, siteKey, false)
-			if err != nil {
-				continue
-			}
-			if len(siteAssets) == 0 {
-				logger.Info("deleting site folder because key is empty", zap.String("site_key", siteKey))
-				err := storage.Delete(ctx, siteKey)
-				if err != nil {
-					return fmt.Errorf("deleting empty site folder %s: %v", siteKey, err)
-				}
-			}
+			deleteSiteFolderIfEmpty(ctx, storage, logger, siteKey, &st)
 		}
 	}
+
+	for _, crtKey := range stale {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		default:
+		}
+		removeStaleSiteMembers(ctx, storage, logger, crtKey, &st)
+	}
+
+	st.complete = true
 	return nil
+}
+
+// deleteSiteFolderIfEmpty deletes a site folder that lists nothing.
+func deleteSiteFolderIfEmpty(ctx context.Context, storage Storage, logger *zap.Logger, siteKey string, st *cleanPassStats) {
+	siteAssets, err := storage.List(ctx, siteKey, false)
+	if err != nil || len(siteAssets) > 0 {
+		return
+	}
+	logger.Info("deleting site folder because key is empty", zap.String("site_key", siteKey))
+	if err := storage.Delete(ctx, siteKey); err != nil {
+		logger.Error("could not delete empty site folder", zap.String("site_key", siteKey), zap.Error(err))
+		st.deleteErrors++
+	}
+}
+
+// removeStaleSiteMembers removes the certificate, key and metadata members of
+// one site folder whose values do not exist, if the certificate is still
+// missing now. A member whose value exists, or whose load fails for any other
+// reason, stays.
+func removeStaleSiteMembers(ctx context.Context, storage Storage, logger *zap.Logger, crtKey string, st *cleanPassStats) {
+	if _, err := storage.Load(ctx, crtKey); !errors.Is(err, fs.ErrNotExist) {
+		return
+	}
+
+	siteKey := path.Dir(crtKey)
+	listed, err := storage.List(ctx, siteKey, false)
+	if err != nil {
+		logger.Error("listing site contents", zap.String("site_key", siteKey), zap.Error(err))
+		st.skipped++
+		return
+	}
+
+	baseName := strings.TrimSuffix(crtKey, ".crt")
+	related := map[string]bool{crtKey: true, baseName + ".key": true, baseName + ".json": true}
+	for _, key := range listed {
+		if !related[key] {
+			continue
+		}
+		if _, err := storage.Load(ctx, key); !errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err := storage.Delete(ctx, key); err != nil {
+			logger.Error("could not remove folder member whose value does not exist",
+				zap.String("asset_key", key), zap.Error(err))
+			st.deleteErrors++
+			continue
+		}
+		logger.Info("removed folder member whose value does not exist", zap.String("asset_key", key))
+		st.staleRemoved++
+	}
+
+	deleteSiteFolderIfEmpty(ctx, storage, logger, siteKey, st)
 }
 
 // forceRenew forcefully renews cert and replaces it in the cache, and returns the new certificate. It is intended
