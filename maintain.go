@@ -705,10 +705,14 @@ func CleanStorage(ctx context.Context, storage Storage, opts CleanStorageOptions
 		}
 	}
 	if opts.ExpiredCerts {
-		err := deleteExpiredCerts(ctx, storage, opts.Logger, opts.ExpiredCertGracePeriod)
+		st := cleanPassStats{started: time.Now()}
+		err := deleteExpiredCerts(ctx, storage, opts.Logger, opts.ExpiredCertGracePeriod, &st)
 		if err != nil {
 			opts.Logger.Error("deleting expired certificates staples", zap.Error(err))
 		}
+		st.finished = time.Now()
+		st.log(opts.Logger)
+		storeCleanSummary(ctx, storage, opts.Logger, st.summary(opts.InstanceID, opts.ExpiredCertGracePeriod))
 	}
 	// TODO: delete stale locks?
 
@@ -775,10 +779,92 @@ func deleteOldOCSPStaples(ctx context.Context, storage Storage, logger *zap.Logg
 }
 
 // cleanPassStats is what one pass of deleteExpiredCerts did. It is logged as
-// one line per pass, so a cleaner that has stopped deleting shows in the logs.
+// one line per pass and stored as cleanSummaryKey, so a cleaner that has
+// stopped deleting shows without reading the logs.
 type cleanPassStats struct {
 	sites, certsChecked, expiredDeleted, skipped, deleteErrors int
 	complete                                                   bool
+	started, finished                                          time.Time
+	skippedByReason                                            map[string]int
+}
+
+// skip counts an entry the pass could not judge, by why.
+func (st *cleanPassStats) skip(reason string) {
+	st.skipped++
+	if st.skippedByReason == nil {
+		st.skippedByReason = map[string]int{}
+	}
+	st.skippedByReason[reason]++
+}
+
+// Skip reasons. skipNotExist is a listed .crt whose load said it does not
+// exist: a folder member whose value is gone, or a failed read reported that
+// way by the storage.
+const (
+	skipListError  = "list_error"
+	skipNotExist   = "not_exist"
+	skipLoadError  = "load_error"
+	skipNotPEM     = "not_pem"
+	skipParseError = "parse_error"
+)
+
+// cleanSummaryKey holds the summary of the last expired-certificate pass,
+// beside last_clean.json.
+const cleanSummaryKey = "np_clean_summary.json"
+
+// cleanSummaryTimeout bounds the summary's write, which has a context of its
+// own so a pass cut short still records itself.
+const cleanSummaryTimeout = 5 * time.Second
+
+type cleanSummary struct {
+	Pass               string         `json:"pass"`
+	InstanceID         string         `json:"instance_id,omitempty"`
+	Started            time.Time      `json:"started"`
+	Finished           time.Time      `json:"finished"`
+	Complete           bool           `json:"complete"`
+	GracePeriodSeconds int64          `json:"grace_period_seconds"`
+	Sites              int            `json:"sites"`
+	CertsChecked       int            `json:"certs_checked"`
+	ExpiredDeleted     int            `json:"expired_deleted"`
+	DeleteErrors       int            `json:"delete_errors"`
+	Skipped            int            `json:"skipped"`
+	SkippedByReason    map[string]int `json:"skipped_by_reason"`
+}
+
+func (st cleanPassStats) summary(instanceID string, gracePeriod time.Duration) cleanSummary {
+	reasons := st.skippedByReason
+	if reasons == nil {
+		reasons = map[string]int{}
+	}
+	return cleanSummary{
+		Pass:               "expired_certificates",
+		InstanceID:         instanceID,
+		Started:            st.started,
+		Finished:           st.finished,
+		Complete:           st.complete,
+		GracePeriodSeconds: int64(gracePeriod / time.Second),
+		Sites:              st.sites,
+		CertsChecked:       st.certsChecked,
+		ExpiredDeleted:     st.expiredDeleted,
+		DeleteErrors:       st.deleteErrors,
+		Skipped:            st.skipped,
+		SkippedByReason:    reasons,
+	}
+}
+
+// storeCleanSummary stores the pass's summary. A failure is logged and never
+// fails the pass.
+func storeCleanSummary(ctx context.Context, storage Storage, logger *zap.Logger, sum cleanSummary) {
+	raw, err := json.Marshal(sum)
+	if err == nil {
+		wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanSummaryTimeout)
+		defer cancel()
+		err = storage.Store(wctx, cleanSummaryKey, raw)
+	}
+	if err != nil {
+		logger.Warn("could not store the expired certificate cleaning summary",
+			zap.String("storage_key", cleanSummaryKey), zap.Error(err))
+	}
 }
 
 func (st cleanPassStats) log(logger *zap.Logger) {
@@ -793,6 +879,7 @@ func (st cleanPassStats) log(logger *zap.Logger) {
 			zap.Int("expired_deleted", st.expiredDeleted),
 			zap.Int("skipped", st.skipped),
 			zap.Int("delete_errors", st.deleteErrors),
+			zap.Any("skipped_by_reason", st.skippedByReason),
 			zap.Bool("complete", st.complete),
 		)
 	}
@@ -804,10 +891,7 @@ func (st cleanPassStats) log(logger *zap.Logger) {
 // it is, and the walk goes on. Nothing is deleted on a load error, "does not
 // exist" included: a storage can report a failed read that way (the Redis
 // module does for a timeout), so it proves nothing about the value.
-func deleteExpiredCerts(ctx context.Context, storage Storage, logger *zap.Logger, gracePeriod time.Duration) error {
-	var st cleanPassStats
-	defer func() { st.log(logger) }()
-
+func deleteExpiredCerts(ctx context.Context, storage Storage, logger *zap.Logger, gracePeriod time.Duration, st *cleanPassStats) error {
 	issuerKeys, err := storage.List(ctx, prefixCerts, false)
 	if err != nil {
 		// maybe just hasn't been created yet; no big deal
@@ -823,7 +907,7 @@ func deleteExpiredCerts(ctx context.Context, storage Storage, logger *zap.Logger
 		siteKeys, err := storage.List(ctx, issuerKey, false)
 		if err != nil {
 			logger.Error("listing contents", zap.String("issuer_key", issuerKey), zap.Error(err))
-			st.skipped++
+			st.skip(skipListError)
 			continue
 		}
 
@@ -839,7 +923,7 @@ func deleteExpiredCerts(ctx context.Context, storage Storage, logger *zap.Logger
 			siteAssets, err := storage.List(ctx, siteKey, false)
 			if err != nil {
 				logger.Error("listing site contents", zap.String("site_key", siteKey), zap.Error(err))
-				st.skipped++
+				st.skip(skipListError)
 				continue
 			}
 
@@ -852,21 +936,25 @@ func deleteExpiredCerts(ctx context.Context, storage Storage, logger *zap.Logger
 				if err != nil {
 					logger.Warn("skipping certificate file that could not be loaded",
 						zap.String("asset_key", assetKey), zap.Error(err))
-					st.skipped++
+					if errors.Is(err, fs.ErrNotExist) {
+						st.skip(skipNotExist)
+					} else {
+						st.skip(skipLoadError)
+					}
 					continue
 				}
 				block, _ := pem.Decode(certFile)
 				if block == nil || block.Type != "CERTIFICATE" {
 					logger.Warn("skipping certificate file that does not contain a PEM-encoded certificate",
 						zap.String("asset_key", assetKey))
-					st.skipped++
+					st.skip(skipNotPEM)
 					continue
 				}
 				cert, err := x509.ParseCertificate(block.Bytes)
 				if err != nil {
 					logger.Warn("skipping malformed certificate file",
 						zap.String("asset_key", assetKey), zap.Error(err))
-					st.skipped++
+					st.skip(skipParseError)
 					continue
 				}
 				st.certsChecked++
@@ -902,7 +990,7 @@ func deleteExpiredCerts(ctx context.Context, storage Storage, logger *zap.Logger
 				}
 			}
 
-			deleteSiteFolderIfEmpty(ctx, storage, logger, siteKey, &st)
+			deleteSiteFolderIfEmpty(ctx, storage, logger, siteKey, st)
 		}
 	}
 

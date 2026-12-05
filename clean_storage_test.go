@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"io/fs"
@@ -28,14 +29,16 @@ import (
 // cannot represent. Members are listed in insertion order, like a sorted set
 // scored by write time.
 type indexedStorage struct {
-	mu      sync.Mutex
-	values  map[string][]byte
-	dirs    map[string][]string // folder -> members; a folder member ends in "/"
-	loadErr map[string]error
+	mu       sync.Mutex
+	values   map[string][]byte
+	dirs     map[string][]string // folder -> members; a folder member ends in "/"
+	loadErr  map[string]error
+	storeErr map[string]error
+	onList   func(dir string)
 }
 
 func newIndexedStorage() *indexedStorage {
-	return &indexedStorage{values: map[string][]byte{}, dirs: map[string][]string{}, loadErr: map[string]error{}}
+	return &indexedStorage{values: map[string][]byte{}, dirs: map[string][]string{}, loadErr: map[string]error{}, storeErr: map[string]error{}}
 }
 
 func (s *indexedStorage) addMember(key string, isDir bool) {
@@ -84,9 +87,15 @@ func (s *indexedStorage) plantStale(key string) {
 	s.addMember(key, false)
 }
 
-func (s *indexedStorage) Store(_ context.Context, key string, value []byte) error {
+func (s *indexedStorage) Store(ctx context.Context, key string, value []byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.storeErr[key]; err != nil {
+		return err
+	}
 	s.addMember(key, false)
 	s.values[key] = value
 	return nil
@@ -121,6 +130,9 @@ func (s *indexedStorage) Exists(_ context.Context, key string) bool {
 }
 
 func (s *indexedStorage) List(_ context.Context, dir string, _ bool) ([]string, error) {
+	if s.onList != nil {
+		s.onList(dir)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var out []string
@@ -204,13 +216,41 @@ func cleanTestLogger() (*zap.Logger, *observer.ObservedLogs) {
 
 func runClean(t *testing.T, s Storage, logger *zap.Logger) {
 	t.Helper()
-	err := CleanStorage(context.Background(), s, CleanStorageOptions{
-		Logger:                 logger,
-		ExpiredCerts:           true,
-		ExpiredCertGracePeriod: 14 * 24 * time.Hour,
-	})
+	err := CleanStorage(context.Background(), s, cleanTestOptions(logger))
 	if err != nil {
 		t.Fatalf("CleanStorage: %v", err)
+	}
+}
+
+func cleanTestOptions(logger *zap.Logger) CleanStorageOptions {
+	return CleanStorageOptions{
+		Logger:                 logger,
+		InstanceID:             "test-instance",
+		ExpiredCerts:           true,
+		ExpiredCertGracePeriod: 14 * 24 * time.Hour,
+	}
+}
+
+// storedSummary reads the record a pass leaves in the store.
+func storedSummary(t *testing.T, s *indexedStorage) map[string]any {
+	t.Helper()
+	raw, err := s.Load(context.Background(), "np_clean_summary.json")
+	if err != nil {
+		t.Fatalf("no cleaning summary stored: %v", err)
+	}
+	var sum map[string]any
+	if err := json.Unmarshal(raw, &sum); err != nil {
+		t.Fatalf("summary is not JSON: %v (%s)", err, raw)
+	}
+	return sum
+}
+
+func assertSummaryCounts(t *testing.T, sum map[string]any, want map[string]float64) {
+	t.Helper()
+	for k, v := range want {
+		if got, ok := sum[k].(float64); !ok || got != v {
+			t.Errorf("stored summary %s = %v, want %v", k, sum[k], v)
+		}
 	}
 }
 
@@ -309,6 +349,23 @@ func TestCleanStorageSkipsListedCertWhoseValueIsGone(t *testing.T) {
 	if _, ok := fields["stale_members_removed"]; ok {
 		t.Error("the summary reports stale member removal, which the cleaner must not do")
 	}
+
+	sum := storedSummary(t, s)
+	assertSummaryCounts(t, sum, map[string]float64{
+		"sites": 4, "certs_checked": 3, "expired_deleted": 1, "skipped": 1, "delete_errors": 0,
+		"grace_period_seconds": 14 * 24 * 3600,
+	})
+	if sum["complete"] != true || sum["instance_id"] != "test-instance" || sum["pass"] != "expired_certificates" {
+		t.Errorf("stored summary = %v", sum)
+	}
+	if reasons, _ := sum["skipped_by_reason"].(map[string]any); len(reasons) != 1 || reasons["not_exist"] != float64(1) {
+		t.Errorf("skipped_by_reason = %v, want not_exist 1", sum["skipped_by_reason"])
+	}
+	started, err1 := time.Parse(time.RFC3339Nano, sum["started"].(string))
+	finished, err2 := time.Parse(time.RFC3339Nano, sum["finished"].(string))
+	if err1 != nil || err2 != nil || finished.Before(started) || time.Since(started) > time.Minute {
+		t.Errorf("started %v, finished %v", sum["started"], sum["finished"])
+	}
 }
 
 // A value that does not decode or parse, and a load that fails, are skipped and
@@ -339,6 +396,67 @@ func TestCleanStorageSkipsUnreadableCertsWithoutRemovingThem(t *testing.T) {
 	}
 	if got := summary.ContextMap()["skipped"]; got != int64(3) {
 		t.Errorf("summary skipped = %v, want 3", got)
+	}
+
+	reasons, _ := storedSummary(t, s)["skipped_by_reason"].(map[string]any)
+	want := map[string]any{"not_pem": float64(1), "parse_error": float64(1), "load_error": float64(1)}
+	if len(reasons) != len(want) {
+		t.Errorf("skipped_by_reason = %v, want %v", reasons, want)
+	}
+	for k, v := range want {
+		if reasons[k] != v {
+			t.Errorf("skipped_by_reason[%s] = %v, want %v", k, reasons[k], v)
+		}
+	}
+}
+
+// The summary is a record for people, so failing to store it never costs the
+// pass: the expired certificate still goes and last_clean.json is still
+// written.
+func TestCleanStorageGoesOnWhenItsSummaryCannotBeStored(t *testing.T) {
+	s := newIndexedStorage()
+	storeSite(t, s, "expired.example", certExpiringAt(t, "expired.example", time.Now().Add(-30*24*time.Hour)))
+	s.storeErr["np_clean_summary.json"] = errors.New("i/o timeout")
+
+	logger, logs := cleanTestLogger()
+	runClean(t, s, logger)
+
+	assertSiteGone(t, s, "expired.example", "expired past the grace")
+	if !s.Exists(context.Background(), "last_clean.json") {
+		t.Error("last_clean.json was not written")
+	}
+	if s.Exists(context.Background(), "np_clean_summary.json") {
+		t.Error("a summary was stored despite the failing write")
+	}
+	if n := logs.FilterMessage("could not store the expired certificate cleaning summary").Len(); n != 1 {
+		t.Errorf("want one warning about the summary, got %d", n)
+	}
+}
+
+// A pass cut short, by a shutdown or a roll, still records itself as
+// incomplete: the summary is stored with a context of its own.
+func TestCleanStorageRecordsAPassCutShort(t *testing.T) {
+	s := newIndexedStorage()
+	storeSite(t, s, "expired.example", certExpiringAt(t, "expired.example", time.Now().Add(-30*24*time.Hour)))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	s.onList = func(dir string) {
+		if dir == "certificates/"+cleanTestIssuer {
+			cancel()
+		}
+	}
+
+	logger, logs := cleanTestLogger()
+	_ = CleanStorage(ctx, s, cleanTestOptions(logger))
+
+	assertSitePresent(t, s, "expired.example", "the pass stopped before reaching it")
+	sum := storedSummary(t, s)
+	if sum["complete"] != false {
+		t.Errorf("stored summary complete = %v, want false", sum["complete"])
+	}
+	if got := onlySummary(t, logs); got.Level != zapcore.WarnLevel {
+		t.Errorf("an incomplete pass logs its summary at %v, want warn", got.Level)
 	}
 }
 
